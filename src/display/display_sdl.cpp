@@ -20,6 +20,9 @@
 
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_vulkan.h>
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
 
 #include <atomic>
 #include <chrono>
@@ -304,11 +307,28 @@ bool init(bool preferGpu) {
     SDL_WindowFlags flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY | SDL_WINDOW_HIDDEN;
     if (g_startFullscreen) flags |= SDL_WINDOW_FULLSCREEN;
 
+    int initW = 1600, initH = 900;
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+    SDL_DisplayID primaryDisplay = SDL_GetPrimaryDisplay();
+    const SDL_DisplayMode* dm = SDL_GetDesktopDisplayMode(primaryDisplay);
+    if (dm && dm->w > 0 && dm->h > 0) {
+        initW = dm->w;
+        initH = dm->h;
+    }
+    flags &= ~SDL_WINDOW_HIDDEN;
+#endif
+
     const char* forceSdl = std::getenv("XC_SDL_RENDERER");
     if (preferGpu && !(forceSdl && forceSdl[0] && forceSdl[0] != '0')) {
-        g_window = SDL_CreateWindow("PSBox Cloud Gaming", 1600, 900, flags | SDL_WINDOW_VULKAN);
+        g_window = SDL_CreateWindow("PSBox Cloud Gaming", initW, initH, flags | SDL_WINDOW_VULKAN);
         if (g_window) {
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+            SDL_SetWindowFullscreen(g_window, true);
+            SDL_SyncWindow(g_window);
+            g_shown = true;
+#else
             SDL_SetWindowMinimumSize(g_window, 640, 360);
+#endif
             Uint32 extCount = 0;
             const char* const* exts = SDL_Vulkan_GetInstanceExtensions(&extCount);
             gpu::Wsi wsi;
@@ -343,13 +363,19 @@ bool init(bool preferGpu) {
         XC_LOGW("display: Vulkan GPU path unavailable; falling back to SDL_Renderer");
     }
 
-    g_window = SDL_CreateWindow("PSBox Cloud Gaming", 1600, 900, flags);
+    g_window = SDL_CreateWindow("PSBox Cloud Gaming", initW, initH, flags);
     if (!g_window) {
         XC_LOGE("display: window: %s", SDL_GetError());
         SDL_QuitSubSystem(SDL_INIT_VIDEO);
         return false;
     }
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+    SDL_SetWindowFullscreen(g_window, true);
+    SDL_SyncWindow(g_window);
+    g_shown = true;
+#else
     SDL_SetWindowMinimumSize(g_window, 640, 360);
+#endif
     g_renderer = SDL_CreateRenderer(g_window, nullptr);
     if (!g_renderer) {
         XC_LOGE("display: renderer: %s", SDL_GetError());
