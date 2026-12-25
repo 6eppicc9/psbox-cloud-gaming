@@ -244,14 +244,15 @@ void updateBox() {
     const bool streaming = g_streamingMode.load(std::memory_order_relaxed);
     const bool uiFull = g_uiFullFrame.load(std::memory_order_relaxed);
     const int aspect = g_streamAspect.load(std::memory_order_relaxed);
-    // On compact non-16:9 handhelds (e.g. 640x480 4:3 Anbernic RG DS), fill 100% of the
-    // display in UI/Home/Loft room (with 4:3 crop -> 1:1 square pixels), while 16:9 full-frame
-    // minigames (Kart/UNO/Poker/TCG) and game streams obey streamAspect (16:9 default = zero HUD crop).
+#if defined(__APPLE__)
+    const bool iosFullUi = (!streaming && !uiFull);
+#else
+    const bool iosFullUi = false;
+#endif
     const bool compactNon16x9 = (safeW <= 960 && safeW * 9 < safeH * 16);
-    const bool fillFull = (!streaming && !uiFull && compactNon16x9) || ((streaming || uiFull) && aspect != 0);
+    const bool fillFull = iosFullUi || (!streaming && !uiFull && compactNon16x9) || ((streaming || uiFull) && aspect != 0);
 
     if (g_presMode == DisplayPresentationMode::TopScreenOnly) {
-        // Upper screen / Top half: presentation split in half (e.g. clamshell foldables or dual-screen presentation)
         uint32_t halfH = safeH / 2;
         g.boxW = safeW;
         g.boxH = halfH;
