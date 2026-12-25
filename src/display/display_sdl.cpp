@@ -24,6 +24,7 @@
 #include <TargetConditionals.h>
 #endif
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -222,11 +223,6 @@ bool drawGpuFront() {
         if (!gpu::drawRgba(g_front.rgba.data(), g_front.width, g_front.height)) return false;
     } else if (g_front.kind == Kind::Video) {
 #if defined(__ANDROID__)
-        // Non-blocking SurfaceFlinger FIFO pacing: Android often gives a 5-7 image FIFO
-        // swapchain where back-to-back acquires queue multiple frames deep (~35-65 ms lag).
-        // When MAILBOX is unavailable, hold off presenting a new video frame while the previous
-        // present is still in flight (with a safe fallback window) so newer frames overwrite
-        // g_front instead of piling up in SurfaceFlinger, without ever blocking input polling.
         if (!gpu::isMailboxActive() && !g_overlayPending) {
             const uint64_t nowUs = platform::nowUs();
             if (gpu::hasPresentWait()) {
@@ -265,7 +261,7 @@ bool drawGpuFront() {
     if (g_front.kind == Kind::Video) {
         g_lastVideoPresentUs = platform::nowUs();
         g_pendingShows.push_back({gpu::lastPresentId(), g_front.id});
-        if (g_pendingShows.size() > 16) g_pendingShows.pop_front();  // never shown (hidden window)
+        if (g_pendingShows.size() > 16) g_pendingShows.pop_front();
     }
     pollShown();
     return true;
@@ -288,7 +284,6 @@ bool sdlIsFullscreen() { return g_window && (SDL_GetWindowFlags(g_window) & SDL_
 
 void sdlSetFullscreen(bool on) {
     if (!g_window || sdlIsFullscreen() == on) return;
-    // No SDL_SetWindowFullscreenMode(): borderless at the desktop's own mode.
     if (!SDL_SetWindowFullscreen(g_window, on)) XC_LOGW("display: fullscreen: %s", SDL_GetError());
     XC_LOGI("display: %s", on ? "fullscreen" : "windowed");
     g_repaint = true;
@@ -299,6 +294,9 @@ void sdlToggleFullscreen() { sdlSetFullscreen(!sdlIsFullscreen()); }
 std::recursive_mutex& frameMutex() { return g_frameMutex; }
 
 bool init(bool preferGpu) {
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+    SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight");
+#endif
     if (!SDL_InitSubSystem(SDL_INIT_VIDEO)) {
         XC_LOGE("display: SDL video: %s", SDL_GetError());
         return false;
@@ -314,8 +312,10 @@ bool init(bool preferGpu) {
     if (dm && dm->w > 0 && dm->h > 0) {
         initW = dm->w;
         initH = dm->h;
+        if (initW < initH) std::swap(initW, initH);
     }
-    flags &= ~SDL_WINDOW_HIDDEN;
+    flags |= SDL_WINDOW_FULLSCREEN | SDL_WINDOW_BORDERLESS;
+    flags &= ~(SDL_WINDOW_HIDDEN | SDL_WINDOW_RESIZABLE);
 #endif
 
     const char* forceSdl = std::getenv("XC_SDL_RENDERER");
@@ -326,6 +326,7 @@ bool init(bool preferGpu) {
             SDL_SetWindowFullscreen(g_window, true);
             SDL_SyncWindow(g_window);
             g_shown = true;
+            sdlUpdateSafeArea();
 #else
             SDL_SetWindowMinimumSize(g_window, 640, 360);
 #endif
@@ -346,10 +347,12 @@ bool init(bool preferGpu) {
                 w = pw > 0 ? static_cast<uint32_t>(pw) : 0u;
                 h = ph > 0 ? static_cast<uint32_t>(ph) : 0u;
             };
-            // Poll present completion without blocking the main thread's event loop.
             gpu::setPresentWait(false);
             gpu::setMailbox(g_lowLatencyPresent);
             if (wsi.getInstanceProcAddr && exts && gpu::init(wsi)) {
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+                sdlUpdateSafeArea();
+#endif
                 XC_LOGI("display: SDL %d.%d.%d, video driver %s, renderer vulkan%s",
                         SDL_VERSIONNUM_MAJOR(SDL_GetVersion()), SDL_VERSIONNUM_MINOR(SDL_GetVersion()),
                         SDL_VERSIONNUM_MICRO(SDL_GetVersion()), SDL_GetCurrentVideoDriver(),
@@ -373,6 +376,7 @@ bool init(bool preferGpu) {
     SDL_SetWindowFullscreen(g_window, true);
     SDL_SyncWindow(g_window);
     g_shown = true;
+    sdlUpdateSafeArea();
 #else
     SDL_SetWindowMinimumSize(g_window, 640, 360);
 #endif
@@ -431,7 +435,7 @@ void drawRgba(const uint32_t* pixels, int w, int h) {
 
 bool videoSlots(size_t, uint8_t* out[2]) {
     out[0] = out[1] = nullptr;
-    return false;  // no hardware decoder writes into the display here
+    return false;
 }
 void waitVideoSlot(const uint8_t*) {}
 
@@ -450,8 +454,6 @@ bool drawNv12(const uint8_t* y, const uint8_t* uv, int strideY, int strideUV,
         for (int r = 0; r < height; ++r)
             std::memcpy(&g_back.y[static_cast<size_t>(r) * width], y + static_cast<size_t>(r) * strideY, width);
     }
-    // The Vulkan path takes the UV plane as it is (a hardware decoder's
-    // NV12/NV21); SDL_Renderer's IYUV texture needs it split.
     g_back.nv12 = gpu::ready();
     if (g_back.nv12) {
         const size_t row = static_cast<size_t>(cw) * 2;
@@ -485,7 +487,6 @@ bool drawNv12(const uint8_t* y, const uint8_t* uv, int strideY, int strideUV,
 
 bool drawYuv420(const uint8_t* y, const uint8_t* u, const uint8_t* v, int strideY, int strideU, int strideV,
                 int width, int height, bool) {
-    // Never waits for the screen: the mailbox keeps the newest frame.
     if (!y || !u || !v || width <= 0 || height <= 0) return false;
     const int cw = (width + 1) / 2, ch = (height + 1) / 2;
     if (strideY < width || strideU < cw || strideV < cw) return false;
@@ -520,8 +521,8 @@ void present() {
     if (g_back.kind == Kind::None) return;
     g_back.id = ++g_handed;
     g_lastHanded = g_handed;
-    std::swap(g_back, g_mailbox);  // a frame pump() didn't take is dropped
-    g_back.kind = Kind::None;      // its buffers kept for the next draw
+    std::swap(g_back, g_mailbox);
+    g_back.kind = Kind::None;
     g_mailboxFull = true;
     g_mailboxCv.notify_all();
 }
@@ -529,7 +530,6 @@ void present() {
 namespace {
 bool readBackMain(std::vector<uint8_t>& rgb, int& width, int& height);
 
-// Another thread's readBackRgb(), done here with the newest picture.
 void serveReadBack() {
     {
         std::lock_guard<std::mutex> lock(g_mailboxMutex);
@@ -538,7 +538,7 @@ void serveReadBack() {
     ReadBack r;
     r.ok = readBackMain(r.rgb, r.w, r.h);
     std::lock_guard<std::mutex> lock(g_mailboxMutex);
-    if (!g_readBack.asked || g_readBack.done) return;  // given up meanwhile
+    if (!g_readBack.asked || g_readBack.done) return;
     r.asked = r.done = true;
     g_readBack = std::move(r);
     g_readBackCv.notify_all();
@@ -552,6 +552,9 @@ void pump() {
         if (gpu::ready()) {
             if (gpu::recreateSurface()) {
                 g_needSurfaceRecreate.store(false);
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+                sdlUpdateSafeArea();
+#endif
             } else {
                 return;
             }
@@ -577,8 +580,6 @@ void pump() {
             g_overlayPending = true;
         }
     }
-    // Minimized or covered: nothing drawn, the mailbox still emptied (the
-    // newest frame goes up once the window shows again).
     if (g_shown && (SDL_GetWindowFlags(g_window) & (SDL_WINDOW_MINIMIZED | SDL_WINDOW_OCCLUDED))) return;
     bool repaint = g_repaint.exchange(false);
     if (!g_frontPending && !g_overlayPending && !repaint) return;
@@ -667,7 +668,7 @@ void setOverlayRefreshAlways(bool on) { gpu::setOverlayRefreshAlways(on); }
 DisplayCaps caps() {
     DisplayCaps c;
     c.upscalers = c.deband = c.sharpen = gpu::ready();
-    c.presentTiming = true;  // the frame handed over, and when pump() presented it
+    c.presentTiming = true;
     c.highRefreshSwitch = canSwitchRefresh();
     return c;
 }
@@ -858,11 +859,15 @@ void sdlUpdateSafeArea() {
             XC_LOGI("display: safe area insets L=%d T=%d R=%d B=%d (window %dx%d)",
                     g_safeArea.left, g_safeArea.top, g_safeArea.right, g_safeArea.bottom, winW, winH);
             gpu::setSafeAreaInsets(g_safeArea.left, g_safeArea.top, g_safeArea.right, g_safeArea.bottom);
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+            gpu::setPresentationMode(gpu::DisplayPresentationMode::Standard);
+#else
             if (winH > winW) {
                 gpu::setPresentationMode(gpu::DisplayPresentationMode::TopScreenOnly);
             } else {
                 gpu::setPresentationMode(gpu::DisplayPresentationMode::Standard);
             }
+#endif
         }
     }
 }
@@ -882,7 +887,6 @@ bool lastShown(uint64_t& id, uint64_t& atUs) {
 
 namespace {
 
-// The picture on screen read back (main thread).
 bool readBackMain(std::vector<uint8_t>& rgb, int& width, int& height) {
     if (g_front.kind == Kind::None) return false;
     if (g_suspended.load() || g_needSurfaceRecreate.load()) return false;
@@ -896,7 +900,6 @@ bool readBackMain(std::vector<uint8_t>& rgb, int& width, int& height) {
     if (!g_readTex) {
         const char* renderer = SDL_GetRendererName(g_renderer);
         const bool gles2 = renderer && std::strcmp(renderer, "opengles2") == 0;
-        // SDL's OpenGL ES 2 YUV shader writes RGBA even to a BGRA target.
         const auto format = gles2 ? SDL_PIXELFORMAT_RGBA32 : SDL_PIXELFORMAT_ARGB8888;
         g_readTex = SDL_CreateTexture(g_renderer, format, SDL_TEXTUREACCESS_TARGET, kWidth, kHeight);
     }
@@ -907,7 +910,7 @@ bool readBackMain(std::vector<uint8_t>& rgb, int& width, int& height) {
     renderScene();
     SDL_Surface* read = SDL_RenderReadPixels(g_renderer, nullptr);
     SDL_SetRenderTarget(g_renderer, nullptr);
-    g_repaint = true;  // the window's picture drawn again at the next pump()
+    g_repaint = true;
     if (!read) {
         XC_LOGW("display: read back: %s", SDL_GetError());
         return false;
@@ -929,13 +932,11 @@ bool readBackMain(std::vector<uint8_t>& rgb, int& width, int& height) {
 bool readBackRgb(std::vector<uint8_t>& rgb, int& width, int& height) {
     if (!g_renderer && !gpu::ready()) return false;
     if (onMainThread()) return readBackMain(rgb, width, height);
-    // The renderer is the main thread's: asked of its next pump(), waited
-    // for a while (the main loop pumps each pass; not while it is closing).
     std::unique_lock<std::mutex> lock(g_mailboxMutex);
-    if (g_readBack.asked) return false;  // one at a time
+    if (g_readBack.asked) return false;
     g_readBack = ReadBack{};
     g_readBack.asked = true;
-    g_mailboxCv.notify_all();  // idleWait() returns: the main loop pumps
+    g_mailboxCv.notify_all();
     bool done = g_readBackCv.wait_for(lock, std::chrono::milliseconds(500), [] { return g_readBack.done; });
     g_readBack.asked = false;
     if (!done || !g_readBack.ok) {
@@ -965,7 +966,11 @@ bool sdlWindowToLogical(float winX, float winY, float& logX, float& logY) {
                       ? static_cast<float>(winH - g_safeArea.top - g_safeArea.bottom)
                       : static_cast<float>(winH);
 
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+    bool topOnly = false;
+#else
     bool topOnly = (winH > winW);
+#endif
     float targetH = topOnly ? (safeH * 0.5f) : safeH;
     float scale = std::min(safeW / static_cast<float>(kWidth), targetH / static_cast<float>(kHeight));
     if (scale <= 0.0f) return false;
