@@ -967,10 +967,12 @@ bool sdlWindowToLogical(float winX, float winY, float& logX, float& logY) {
                       : static_cast<float>(winH);
 
 #if defined(__APPLE__) && TARGET_OS_IPHONE
-    bool topOnly = false;
+    if (safeW <= 0.0f || safeH <= 0.0f) return false;
+    logX = ((winX - safeX) / safeW) * static_cast<float>(kWidth);
+    logY = ((winY - safeY) / safeH) * static_cast<float>(kHeight);
+    return (logX >= 0.0f && logX <= static_cast<float>(kWidth) && logY >= 0.0f && logY <= static_cast<float>(kHeight));
 #else
     bool topOnly = (winH > winW);
-#endif
     float targetH = topOnly ? (safeH * 0.5f) : safeH;
     float scale = std::min(safeW / static_cast<float>(kWidth), targetH / static_cast<float>(kHeight));
     if (scale <= 0.0f) return false;
@@ -981,6 +983,7 @@ bool sdlWindowToLogical(float winX, float winY, float& logX, float& logY) {
     logX = (winX - offsetX) / scale;
     logY = (winY - offsetY) / scale;
     return (logX >= 0.0f && logX <= static_cast<float>(kWidth) && logY >= 0.0f && logY <= static_cast<float>(kHeight));
+#endif
 }
 
 }  // namespace xc::display
