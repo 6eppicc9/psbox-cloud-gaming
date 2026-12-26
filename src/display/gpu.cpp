@@ -234,10 +234,15 @@ struct GpuSafeArea {
 void updateBox() {
     uint32_t prevW = g.boxW;
     uint32_t prevH = g.boxH;
+#if defined(__APPLE__)
+    uint32_t safeX = 0;
+    uint32_t safeW = g.extent.width;
+#else
     uint32_t safeX = g_safeArea.left;
-    uint32_t safeY = g_safeArea.top;
     uint32_t safeW = (g.extent.width > (g_safeArea.left + g_safeArea.right))
                      ? (g.extent.width - g_safeArea.left - g_safeArea.right) : g.extent.width;
+#endif
+    uint32_t safeY = g_safeArea.top;
     uint32_t safeH = (g.extent.height > (g_safeArea.top + g_safeArea.bottom))
                      ? (g.extent.height - g_safeArea.top - g_safeArea.bottom) : g.extent.height;
 
