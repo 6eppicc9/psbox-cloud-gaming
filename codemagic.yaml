@@ -13,7 +13,7 @@ workflows:
       - name: Build arm64 iOS binary with vendored SDL3
         script: |
           mkdir -p "$CM_BUILD_DIR/tmp"
-          cmake -S deps/SDL -B build-sdl-ios -G Ninja \
+          cmake -S deps/SDL -B build-sdl-ios \
             -DCMAKE_SYSTEM_NAME=iOS \
             -DCMAKE_OSX_SYSROOT=iphoneos \
             -DCMAKE_OSX_ARCHITECTURES=arm64 \
@@ -23,12 +23,12 @@ workflows:
             -DSDL_SHARED=OFF \
             -DSDL_TESTS=OFF \
             -DCMAKE_INSTALL_PREFIX="$CM_BUILD_DIR/tmp/sdl-ios"
-          cmake --build build-sdl-ios
+          cmake --build build-sdl-ios -j$(sysctl -n hw.ncpu)
           cmake --install build-sdl-ios
 
           git clone -q --depth 1 --branch v1.4.309 https://github.com/KhronosGroup/Vulkan-Headers.git "$CM_BUILD_DIR/tmp/headers"
 
-          cmake -S . -B build-ios -G Ninja \
+          cmake -S . -B build-ios \
             -DCMAKE_SYSTEM_NAME=iOS \
             -DCMAKE_OSX_SYSROOT=iphoneos \
             -DCMAKE_OSX_ARCHITECTURES=arm64 \
@@ -37,7 +37,7 @@ workflows:
             -DXCLOUD_DESKTOP_APP=ON \
             -DSDL3_DIR="$CM_BUILD_DIR/tmp/sdl-ios/lib/cmake/SDL3" \
             -DCMAKE_CXX_FLAGS="-I$CM_BUILD_DIR/tmp/headers/include"
-          cmake --build build-ios --target psbox
+          cmake --build build-ios --target psbox -j$(sysctl -n hw.ncpu)
       - name: Package unsigned experimental IPA
         script: |
           bash tools/ios/package-ipa.sh build-ios dist
