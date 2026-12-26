@@ -967,8 +967,8 @@ bool sdlWindowToLogical(float winX, float winY, float& logX, float& logY) {
                       : static_cast<float>(winH);
 
 #if defined(__APPLE__) && TARGET_OS_IPHONE
-    if (safeW <= 0.0f || safeH <= 0.0f) return false;
-    logX = ((winX - safeX) / safeW) * static_cast<float>(kWidth);
+    if (winW <= 0 || safeH <= 0.0f) return false;
+    logX = (winX / static_cast<float>(winW)) * static_cast<float>(kWidth);
     logY = ((winY - safeY) / safeH) * static_cast<float>(kHeight);
     return (logX >= 0.0f && logX <= static_cast<float>(kWidth) && logY >= 0.0f && logY <= static_cast<float>(kHeight));
 #else
