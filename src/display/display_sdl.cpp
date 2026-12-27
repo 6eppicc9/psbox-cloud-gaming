@@ -1,15 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 RafaelNGP
-// display.h on SDL3 (the desktop app): a resizable window showing the app's
-// 1920x1080 picture letterboxed. When Vulkan 1.3 comes up on the window,
-// display/gpu.cpp runs the same compute pipeline as the PS5 (BT.709 YUV +
-// deband, Anime4K Restore, FSR 1 EASU or Anime4K x2 upscale, RCAS sharpening
-// and overlay blend); otherwise an SDL_Renderer is used as a fallback.
-//
-// Either way, window and GPU/renderer calls stay on the main thread: drawing
-// threads fill a back frame under frameMutex(), present() swaps it into a
-// one-slot mailbox (the newest wins, nobody waits for the screen), and
-// pump(), each pass of the main loop, presents it.
 #include <cstdint>
 #include "display/display.h"
 #include "display/display_sdl.h"
@@ -39,15 +29,14 @@ namespace {
 
 enum class Kind { None, Menu, Video };
 
-// A picture handed from a drawing thread to the main thread.
 struct Frame {
     Kind kind = Kind::None;
-    std::vector<uint32_t> rgba;    // Menu: kWidth x kHeight, 0xAABBGGRR
-    std::vector<uint8_t> y, u, v;  // Video: the planes, rows packed
-    bool nv12 = false;             // Video: u holds the interleaved UV plane (the Vulkan path)
-    bool nv21 = false;             // Video: u holds the interleaved VU plane (the Vulkan path)
-    int width = 0, height = 0;     // Video
-    uint64_t id = 0;               // present()'s count when handed over
+    std::vector<uint32_t> rgba;
+    std::vector<uint8_t> y, u, v;
+    bool nv12 = false;
+    bool nv21 = false;
+    int width = 0, height = 0;
+    uint64_t id = 0;
 };
 
 struct Overlay {
@@ -57,7 +46,6 @@ struct Overlay {
     bool on = false;
 };
 
-// Main thread only.
 SDL_Window* g_window = nullptr;
 SDL_Renderer* g_renderer = nullptr;
 SDL_Texture* g_uiTex = nullptr;
@@ -66,41 +54,38 @@ SDL_Texture* g_videoTex = nullptr;
 int g_videoW = 0, g_videoH = 0;
 SDL_Texture* g_overlayTex = nullptr;
 int g_overlayW = 0, g_overlayH = 0;
-SDL_Texture* g_readTex = nullptr;  // readBackRgb()'s target
+SDL_Texture* g_readTex = nullptr;
 SDL_ThreadID g_mainThread = 0;
-bool g_startFullscreen = true;  // the setting's default
-bool g_startForced = false;     // the command line chose
-bool g_shown = false;  // the window shows from its first picture on
-std::atomic<bool> g_lowLatencyPresent{true};  // setLowLatencyPresent(): MAILBOX when offered
+bool g_startFullscreen = true;
+bool g_startForced = false;
+bool g_shown = false;
+std::atomic<bool> g_lowLatencyPresent{true};
 std::atomic<bool> g_suspended{false};
 std::atomic<bool> g_needSurfaceRecreate{false};
 SafeAreaInsets g_safeArea{};
+std::atomic<bool> g_iosStreaming{false};
+std::atomic<int> g_iosAspect{0};
 
-// Video frames handed to the GPU, by present id, until the screen shows them
-// (VK_KHR_present_wait, polled without waiting in every pump()): each frame
-// gets the time it reached the screen itself, not the one an earlier present
-// got there at. Main thread only.
 struct PendingShow {
     uint64_t presentId, frameId;
 };
 std::deque<PendingShow> g_pendingShows;
-Frame g_front;         // the picture on screen
+Frame g_front;
 Overlay g_overlayShown;
-bool g_frontPending = false, g_overlayPending = false;  // not uploaded yet
+bool g_frontPending = false, g_overlayPending = false;
 uint64_t g_lastVideoPresentUs = 0;
 std::atomic<bool> g_highRefresh{false};
 
-std::recursive_mutex g_frameMutex;  // display.h's: held around a draw and its present()
-Frame g_back;             // being drawn (under g_frameMutex)
+std::recursive_mutex g_frameMutex;
+Frame g_back;
 
 std::mutex g_mailboxMutex;
 std::condition_variable g_mailboxCv;
-Frame g_mailbox;  // the newest picture handed over
+Frame g_mailbox;
 bool g_mailboxFull = false;
 uint64_t g_handed = 0;
 std::atomic<uint64_t> g_lastHanded{0};
-// readBackRgb() from another thread (the video thread's screenshots): asked
-// here, done by the next pump() on the main thread (under g_mailboxMutex).
+
 struct ReadBack {
     bool asked = false, done = false, ok = false;
     std::vector<uint8_t> rgb;
@@ -115,12 +100,25 @@ bool g_overlayChanged = false;
 
 std::atomic<bool> g_repaint{false};
 std::mutex g_shownMutex;
-uint64_t g_shownId = 0, g_shownAtUs = 0;  // the last video frame presented
+uint64_t g_shownId = 0, g_shownAtUs = 0;
 
 bool onMainThread() { return g_mainThread != 0 && SDL_GetCurrentThreadID() == g_mainThread; }
 
-// The video texture at the stream's size: BT.709 limited range, what the
-// decoder gives (the GPU converts it).
+void updateIosPresentation() {
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+    if (!g_renderer) return;
+    const bool streaming = g_iosStreaming.load(std::memory_order_relaxed);
+    const int aspect = g_iosAspect.load(std::memory_order_relaxed);
+    SDL_RendererLogicalPresentation mode = SDL_LOGICAL_PRESENTATION_STRETCH;
+    if (streaming && aspect == 0) {
+        mode = SDL_LOGICAL_PRESENTATION_LETTERBOX;
+    } else if (streaming && aspect == 2) {
+        mode = SDL_LOGICAL_PRESENTATION_OVERSCAN;
+    }
+    SDL_SetRenderLogicalPresentation(g_renderer, kWidth, kHeight, mode);
+#endif
+}
+
 bool videoTexture(int w, int h) {
     if (g_videoTex && g_videoW == w && g_videoH == h) return true;
     if (g_videoTex) SDL_DestroyTexture(g_videoTex);
@@ -143,7 +141,6 @@ bool videoTexture(int w, int h) {
     return true;
 }
 
-// What pump() took from the mailbox and the overlay, into the textures.
 void upload() {
     if (g_frontPending) {
         g_frontPending = false;
@@ -184,7 +181,6 @@ void upload() {
     }
 }
 
-// The picture on the current target, in the 1920x1080 logical space.
 void renderScene() {
     SDL_SetRenderDrawColor(g_renderer, 0, 0, 0, 255);
     SDL_RenderClear(g_renderer);
@@ -201,7 +197,6 @@ void renderScene() {
     }
 }
 
-// The newest handed frame the GPU says is on the screen, with that time.
 void pollShown() {
     if (g_pendingShows.empty()) return;
     uint64_t gpuId = 0, atUs = 0;
@@ -296,6 +291,8 @@ std::recursive_mutex& frameMutex() { return g_frameMutex; }
 bool init(bool preferGpu) {
 #if defined(__APPLE__) && TARGET_OS_IPHONE
     SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight");
+    // Pe iOS (inclusiv in LiveContainer), Metal nativ (SDL_Renderer) evita taierea ferestrei MoltenVK si umple 100% din ecran.
+    preferGpu = false;
 #endif
     if (!SDL_InitSubSystem(SDL_INIT_VIDEO)) {
         XC_LOGE("display: SDL video: %s", SDL_GetError());
@@ -387,7 +384,11 @@ bool init(bool preferGpu) {
         return false;
     }
     if (!SDL_SetRenderVSync(g_renderer, 1)) XC_LOGW("display: no vsync (%s)", SDL_GetError());
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+    SDL_SetRenderLogicalPresentation(g_renderer, kWidth, kHeight, SDL_LOGICAL_PRESENTATION_STRETCH);
+#else
     SDL_SetRenderLogicalPresentation(g_renderer, kWidth, kHeight, SDL_LOGICAL_PRESENTATION_LETTERBOX);
+#endif
     g_uiTex = SDL_CreateTexture(g_renderer, SDL_PIXELFORMAT_ABGR8888, SDL_TEXTUREACCESS_STREAMING, kWidth, kHeight);
     if (!g_uiTex) {
         XC_LOGE("display: UI texture: %s", SDL_GetError());
@@ -635,10 +636,14 @@ void setUpscaler(int mode) {
     g_repaint = true;
 }
 void setStreamAspect(int mode) {
+    g_iosAspect.store(mode, std::memory_order_relaxed);
+    updateIosPresentation();
     gpu::setStreamAspect(mode);
     g_repaint = true;
 }
 void setStreamingMode(bool active) {
+    g_iosStreaming.store(active, std::memory_order_relaxed);
+    updateIosPresentation();
     gpu::setStreamingMode(active);
     g_repaint = true;
 }
@@ -647,6 +652,13 @@ void setUiFullFrame(bool full) {
     g_repaint = true;
 }
 void physicalSize(int& outW, int& outH) {
+    if (g_window && !gpu::ready()) {
+        int pw = 0, ph = 0;
+        SDL_GetWindowSizeInPixels(g_window, &pw, &ph);
+        outW = pw;
+        outH = ph;
+        return;
+    }
     uint32_t w = 0, h = 0;
     gpu::currentExtent(w, h);
     outW = static_cast<int>(w);
