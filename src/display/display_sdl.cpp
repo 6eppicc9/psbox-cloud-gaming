@@ -107,15 +107,7 @@ bool onMainThread() { return g_mainThread != 0 && SDL_GetCurrentThreadID() == g_
 void updateIosPresentation() {
 #if defined(__APPLE__) && TARGET_OS_IPHONE
     if (!g_renderer) return;
-    const bool streaming = g_iosStreaming.load(std::memory_order_relaxed);
-    const int aspect = g_iosAspect.load(std::memory_order_relaxed);
-    SDL_RendererLogicalPresentation mode = SDL_LOGICAL_PRESENTATION_STRETCH;
-    if (streaming && aspect == 0) {
-        mode = SDL_LOGICAL_PRESENTATION_LETTERBOX;
-    } else if (streaming && aspect == 2) {
-        mode = SDL_LOGICAL_PRESENTATION_OVERSCAN;
-    }
-    SDL_SetRenderLogicalPresentation(g_renderer, kWidth, kHeight, mode);
+    SDL_SetRenderLogicalPresentation(g_renderer, kWidth, kHeight, SDL_LOGICAL_PRESENTATION_STRETCH);
 #endif
 }
 
